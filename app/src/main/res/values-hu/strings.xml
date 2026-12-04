@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tab_home">Kezdőlap</string>
+    <string name="tab_reels">Reels</string>
+    <string name="tab_messages">Üzenetek</string>
+    <string name="tab_search">Keresés</string>
+    <string name="tab_profile">Profil</string>
+    <string name="offline">Nincs kapcsolat. Koppints az újrapróbáláshoz.</string>
+</resources>
