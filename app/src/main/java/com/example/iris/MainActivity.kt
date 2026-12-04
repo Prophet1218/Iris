@@ -91,8 +91,47 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
     private val refreshers = arrayOfNulls<SwipeRefreshLayout>(all.size)
     private val circles = arrayOfNulls<View>(all.size)
     private val atTop = BooleanArray(all.size) { true }
-    /** A chat is open in that tab: the glass bar steps aside so it doesn't cover the message field. */
-    private val inChat = BooleanArray(all.size)
+    /**
+     * What the page in each tab shows: a normal page, Reels (the page sits between the status bar
+     * and the glass bar, like in the Instagram app), or a full-screen page with its own text field
+     * (a chat or the comments), where the glass bar steps aside.
+     */
+    private val mode = IntArray(all.size)
+
+    private fun modeFor(url: String?): Int {
+        val path = url?.let { Uri.parse(it).path } ?: return MODE_NORMAL
+        return when {
+            path.startsWith("/direct/t/") || path.contains("/comments") -> MODE_FULL
+            path.startsWith("/reels/") || path.startsWith("/reel/") -> MODE_REELS
+            else -> MODE_NORMAL
+        }
+    }
+
+    private fun setMode(t: Tab, url: String?) {
+        val m = modeFor(url)
+        if (m == mode[t.ordinal]) return
+        mode[t.ordinal] = m
+        placePage(t)
+        webs[t.ordinal]?.evaluateJavascript(WebScript.build(config(t)), null)
+        if (t == tab) {
+            updateDock()
+            if (m == MODE_REELS) setBarCollapsed(false)
+        }
+    }
+
+    /** Reels: the page fits between the status bar and the glass bar; everything else is edge to edge. */
+    private fun placePage(t: Tab) {
+        val srl = refreshers[t.ordinal] ?: return
+        val lp = srl.layoutParams as FrameLayout.LayoutParams
+        val reels = mode[t.ordinal] == MODE_REELS && imeBottom == 0
+        val top = if (reels) statusTop else 0
+        val bottom = if (reels) navBottom + dp(12) + dp(56) + dp(12) else 0
+        if (lp.topMargin != top || lp.bottomMargin != bottom) {
+            lp.topMargin = top
+            lp.bottomMargin = bottom
+            srl.layoutParams = lp
+        }
+    }
     /** Whether the page was loaded while signed in (if not, it's reloaded after signing in). */
     private val loadedSignedIn = BooleanArray(all.size)
 
@@ -208,6 +247,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         super.onConfigurationChanged(newConfig)
         // light / dark switch: new glass skins, icon colours and page colours
         root.setBackgroundColor(getColor(R.color.app_bg))
+        content.setBackgroundColor(getColor(R.color.app_bg))
         applySkins()
         applyBars()
         updateTabVisuals()
@@ -234,7 +274,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
             setBackgroundColor(getColor(R.color.app_bg))
         }
         // everything the glass refracts
-        content = FrameLayout(this)
+        content = FrameLayout(this).apply { setBackgroundColor(getColor(R.color.app_bg)) }
         root.addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         // "save" pill that shows up after a long press on a picture
@@ -312,12 +352,14 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
     }
 
     private fun config(t: Tab): WebScript.Config {
+        val m = mode[t.ordinal]
         val bottom = when {
-            imeBottom > 0 -> 0
-            inChat[t.ordinal] -> navBottom
+            imeBottom > 0 || m == MODE_REELS -> 0
+            m == MODE_FULL -> navBottom
             else -> navBottom + dp(12) + dp(56) + dp(16)
         }
-        return WebScript.Config((statusTop / density).toInt(), (bottom / density).toInt(), Glass.isNight(this), settings)
+        val top = if (m == MODE_REELS && imeBottom == 0) 0 else statusTop
+        return WebScript.Config((top / density).toInt(), (bottom / density).toInt(), Glass.isNight(this), settings)
     }
 
     private fun pushConfig() {
@@ -326,7 +368,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
 
     /** The bar is hidden while the keyboard is open or a chat fills the screen. */
     private fun updateDock() {
-        val show = imeBottom == 0 && !inChat[tab.ordinal]
+        val show = imeBottom == 0 && mode[tab.ordinal] != MODE_FULL
         val visibleNow = dock.visibility == View.VISIBLE && dock.alpha > 0.5f
         if (show == visibleNow) return
         dock.animate().cancel()
@@ -430,16 +472,12 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                val chat = url?.contains("/direct/t/") == true
-                if (chat != inChat[t.ordinal]) {
-                    inChat[t.ordinal] = chat
-                    view.evaluateJavascript(WebScript.build(config(t)), null)
-                    if (t == tab) updateDock()
-                }
+                setMode(t, url)
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 atTop[t.ordinal] = true
+                setMode(t, url)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -482,6 +520,8 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         refreshers[t.ordinal] = srl
         webs[t.ordinal] = w
+        mode[t.ordinal] = modeFor(urlFor(t))
+        placePage(t)
         loadedSignedIn[t.ordinal] = signedIn()
         w.loadUrl(urlFor(t))
         return w
@@ -517,7 +557,12 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
     }
 
     private fun pushInsetsToPages() {
-        for (srl in refreshers) srl?.setProgressViewOffset(true, statusTop - dp(44), statusTop + dp(40))
+        for (t in all) {
+            val srl = refreshers[t.ordinal] ?: continue
+            val off = if (mode[t.ordinal] == MODE_REELS) 0 else statusTop
+            srl.setProgressViewOffset(true, off - dp(44), off + dp(40))
+            placePage(t)
+        }
         pushConfig()
     }
 
@@ -778,7 +823,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         val night = Glass.isNight(this)
         val tint = if (night) Color.argb(90, 0, 0, 0) else Color.argb(70, 255, 255, 255)
         val scrolled = if (page != null) page.scroll.scrollY > 0 else !atTop[tab.ordinal]
-        if (scrolled && statusTop > 0) l.setTop(statusTop.toFloat(), dpf(18f), dpf(12f), tint, 0f, true)
+        if (scrolled && statusTop > 0 && (page != null || mode[tab.ordinal] != MODE_REELS)) l.setTop(statusTop.toFloat(), dpf(18f), dpf(12f), tint, 0f, true)
         else l.setTop(0f, 0f, 0f, 0, 0f, false)
         l.apply()
     }
@@ -1102,7 +1147,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
     // ---- collapsing on scroll (like Lucent: the bar shrinks to a glass circle with the tab's icon)
 
     private fun collapseOnScroll(dy: Float, top: Boolean) {
-        if (pressP > 0.05f || !settings.collapseBar || imeBottom > 0) return
+        if (pressP > 0.05f || !settings.collapseBar || imeBottom > 0 || mode[tab.ordinal] == MODE_REELS) return
         if (top) setBarCollapsed(false)
         else if (dy > dp(4)) setBarCollapsed(true)
         else if (dy < -dp(4)) setBarCollapsed(false)
@@ -1252,5 +1297,8 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
 
     companion object {
         private const val KEY_PROFILE = "profile_path"
+        private const val MODE_NORMAL = 0
+        private const val MODE_REELS = 1
+        private const val MODE_FULL = 2
     }
 }

@@ -66,6 +66,8 @@ object WebScript {
         '--ig-elevated-background:12,12,12!important;--ig-banner-background:0,0,0!important;' +
         '--ig-highlight-background:18,18,18!important}';
     }
+    // Reels: each video fills its page (no grey bars above and below)
+    if (/^\/reels?\//.test(location.pathname)) s += 'video{object-fit:cover!important;background:#000!important}';
     if (C.round) s += '[data-iris-media]{border-radius:16px!important;overflow:hidden!important}';
     if (C.font && C.font !== 'default' && FONTS[C.font]) {
       s += 'body,body *:not(svg):not(path){font-family:' + FONTS[C.font] + '!important}';
