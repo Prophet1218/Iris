@@ -133,7 +133,14 @@ object WebScript {
               el.setAttribute('data-iris-top', 'bar');
               if (home) {
                 if (pos === 'sticky') el.style.setProperty('position', 'relative', 'important');
-                else { el.style.setProperty('position', 'absolute', 'important'); el.style.setProperty('top', S + 'px', 'important'); }
+                else {
+                  // its own parent may already sit lower: measure and place it exactly at the page top
+                  el.style.setProperty('position', 'absolute', 'important');
+                  el.style.setProperty('top', S + 'px', 'important');
+                  var se = document.scrollingElement, sy = se ? se.scrollTop : 0;
+                  var off = el.getBoundingClientRect().top + sy - S;
+                  if (Math.abs(off) > 0.5) el.style.setProperty('top', (S - off) + 'px', 'important');
+                }
               } else {
                 el.style.setProperty('top', S + 'px', 'important');
               }
