@@ -1,9 +1,12 @@
-## Iris 1.0.0
+## Iris 1.1.0
 
-First test build.
-
-- Instagram in its own app: Home, Reels, Messages, Search and Profile tabs, each kept alive for instant switching
-- Liquid glass tab bar from Lucent: lens, edge light, spring capsule, magnifying drop on press, glowing active icon
-- Instagram's own bottom bar and app banners hidden
-- Light / dark mode follows the phone
-- Photo picker for posting, links outside Instagram open in the browser
+- The glass bar collapses into a small glass circle while scrolling down, like in Lucent
+- Glass band under the status bar: the page flows into a soft blur behind it
+- Pull down to refresh, with the glass refresh ball
+- Settings (long-press the Profile tab): colour dispersion, refraction strength, reduce transparency, collapse on scroll, haptics
+- Feed: hide ads, suggested posts, "Suggested for you" rows, Threads promos, or Reels completely (tab included)
+- Look: AMOLED black, rounded pictures, font, content size
+- Long-press a picture or video to save it to Pictures/Iris
+- Autoplay and start-muted switches for videos
+- Haptic ticks when switching tabs and dragging the capsule; smoother page transitions
+- Five launcher icons to choose from

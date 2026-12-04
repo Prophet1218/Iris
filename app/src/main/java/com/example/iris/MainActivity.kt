@@ -1,22 +1,30 @@
 package com.example.iris
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -28,6 +36,8 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -35,17 +45,20 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.example.iris.Settings.Companion.t
 import kotlin.math.abs
 
 /**
  * Iris: Instagram in its own app. Each tab is a page of instagram.com (kept alive, so switching
  * is instant); the site's own bottom bar is hidden and replaced by the shared liquid glass tab bar
- * of the other apps (Lucent's glass: lens, spring capsule, magnifying drop, glowing active icon).
+ * of the other apps (Lucent's glass: lens, spring capsule, magnifying drop, glowing active icon,
+ * collapsing on scroll), with a glass band under the status bar and a glass pull-to-refresh ball.
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), SettingsPage.Host {
 
     private enum class Tab(val path: String?, val icon: Int, val label: Int) {
         HOME("/", R.drawable.ic_home, R.string.tab_home),
@@ -55,19 +68,32 @@ class MainActivity : AppCompatActivity() {
         PROFILE(null, R.drawable.ic_person, R.string.tab_profile)
     }
 
-    private val tabCount = Tab.values().size
+    private val all = Tab.values()
 
+    /** The tabs in the bar (Reels can be hidden in the settings). */
+    private var shown: List<Tab> = all.toList()
+    private val tabCount get() = shown.size
+    private fun indexOf(t: Tab) = shown.indexOf(t).coerceAtLeast(0)
+
+    private lateinit var settings: Settings
     private lateinit var root: FrameLayout
     private lateinit var content: FrameLayout
     private lateinit var dock: FrameLayout
     private lateinit var tabBar: FrameLayout
     private lateinit var tabIndicator: View
     private lateinit var tabs: LinearLayout
+    private lateinit var collapsedIcon: ImageView
     private lateinit var ghosts: GhostLayer
+    private lateinit var savePill: LinearLayout
 
-    private val webs = arrayOfNulls<WebView>(tabCount)
+    private val webs = arrayOfNulls<WebView>(all.size)
+    private val refreshers = arrayOfNulls<SwipeRefreshLayout>(all.size)
+    private val circles = arrayOfNulls<View>(all.size)
+    private val atTop = BooleanArray(all.size) { true }
     /** Whether the page was loaded while signed in (if not, it's reloaded after signing in). */
-    private val loadedSignedIn = BooleanArray(tabCount)
+    private val loadedSignedIn = BooleanArray(all.size)
+
+    private var settingsPage: SettingsPage? = null
 
     private var lens: LensEffect? = null
     private var lensOn = false
@@ -82,14 +108,35 @@ class MainActivity : AppCompatActivity() {
     private var tabBarBg: HoleDrawable? = null
     private var indicatorFrost: GradientDrawable? = null
     private var indicatorGlass: GlassSkinDrawable? = null
-    private val tabGhost = FloatArray(Tab.values().size)
+    private val tabGhost = FloatArray(all.size)
     private val capWin = RectF()
     private val capLocTmp = IntArray(2)
+
+    // collapsing tab bar
+    private var barCollapse = 0f
+    private var collapseTarget = 0f
+    private var collapseAnim: ValueAnimator? = null
 
     // pressed / dragged glass capsule
     private var pressP = 0f
     private var touchDownX = 0f
     private var draggingTab = false
+    private var longPressed = false
+    private var lastTickIndex = -1
+    private val longPress = Runnable {
+        if (!draggingTab && shown.getOrNull((touchDownX / tabWidth()).toInt()) == Tab.PROFILE) {
+            longPressed = true
+            pressTarget = 0f
+            startCapsule()
+            haptic(HapticFeedbackConstants.LONG_PRESS)
+            openSettings()
+        }
+    }
+
+    // media saved with a long press
+    private var pendingMedia: String? = null
+    private var pendingKind = "image"
+    private val hidePill = Runnable { showSavePill(false) }
 
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val pickFile = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -113,6 +160,9 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
+        settings = Settings(this)
+        applyGlassSettings()
+        shown = visibleTabs()
         buildViews()
         setupGlass()
         setupTabs()
@@ -123,7 +173,9 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 val w = webs[tab.ordinal]
                 when {
+                    settingsPage != null -> closeSettings()
                     w != null && w.canGoBack() -> w.goBack()
+                    barCollapse > 0.5f -> setBarCollapsed(false)
                     tab != Tab.HOME -> selectTab(Tab.HOME)
                     else -> moveTaskToBack(true)
                 }
@@ -151,11 +203,24 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // light / dark switch: new glass skins and icon colours
+        // light / dark switch: new glass skins, icon colours and page colours
         root.setBackgroundColor(getColor(R.color.app_bg))
         applySkins()
         applyBars()
         updateTabVisuals()
+        pushConfig()
+    }
+
+    private fun haptic(kind: Int = HapticFeedbackConstants.CLOCK_TICK) {
+        if (settings.haptics) root.performHapticFeedback(kind)
+    }
+
+    private fun visibleTabs(): List<Tab> = all.filter { !(it == Tab.REELS && settings.hideReels) }
+
+    private fun applyGlassSettings() {
+        Glass.dispersion = settings.dispersion
+        Glass.refraction = settings.refraction / 100f
+        Glass.reduceTransparency = settings.reduceTransparency
     }
 
     // ================================================================ views
@@ -168,6 +233,24 @@ class MainActivity : AppCompatActivity() {
         // everything the glass refracts
         content = FrameLayout(this)
         root.addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // "save" pill that shows up after a long press on a picture
+        savePill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(18), 0, dp(20), 0)
+            visibility = View.GONE
+            alpha = 0f
+        }
+        val si = ImageView(this).apply { setImageResource(R.drawable.ic_download) }
+        savePill.addView(si, LinearLayout.LayoutParams(dp(20), dp(20)))
+        val st = TextView(this).apply {
+            textSize = 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        savePill.addView(st, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        savePill.setOnClickListener { saveMedia() }
+        root.addView(savePill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
 
         // floating glass dock with the tab bar
         dock = FrameLayout(this).apply {
@@ -182,11 +265,18 @@ class MainActivity : AppCompatActivity() {
             clipChildren = false
             clipToPadding = false
         }
-        dock.addView(tabBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        dock.addView(tabBar, FrameLayout.LayoutParams(dp(200), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START))
         tabIndicator = View(this)
         tabBar.addView(tabIndicator, FrameLayout.LayoutParams(0, dp(46), Gravity.CENTER_VERTICAL))
         tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tabBar.addView(tabs, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        tabBar.addView(tabs, FrameLayout.LayoutParams(dp(200), ViewGroup.LayoutParams.MATCH_PARENT))
+        collapsedIcon = ImageView(this).apply {
+            alpha = 0f
+            visibility = View.GONE
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        tabBar.addView(collapsedIcon, FrameLayout.LayoutParams(dp(56), dp(56)))
 
         setContentView(root)
     }
@@ -209,8 +299,15 @@ class MainActivity : AppCompatActivity() {
         return "https://www.instagram.com$path"
     }
 
-    private fun bottomCss(): Int =
-        if (imeBottom > 0) 0 else ((navBottom + dp(12) + dp(56) + dp(16)) / density).toInt()
+    private fun config(): WebScript.Config {
+        val bottom = if (imeBottom > 0) 0 else ((navBottom + dp(12) + dp(56) + dp(16)) / density).toInt()
+        return WebScript.Config((statusTop / density).toInt(), bottom, Glass.isNight(this), settings)
+    }
+
+    private fun pushConfig() {
+        val js = WebScript.build(config())
+        for (w in webs) w?.evaluateJavascript(js, null)
+    }
 
     private fun isInstagram(host: String?): Boolean = host != null && (
         host == "instagram.com" || host.endsWith(".instagram.com") ||
@@ -226,7 +323,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private inner class Bridge {
+    /** Messages from the page script of one tab. */
+    private inner class Bridge(private val t: Tab) {
         @JavascriptInterface
         fun profile(path: String) {
             if (!Regex("^/[A-Za-z0-9._]+/$").matches(path)) return
@@ -238,9 +336,23 @@ class MainActivity : AppCompatActivity() {
                 if (w != null && old == null) w.loadUrl(urlFor(Tab.PROFILE))
             }
         }
-    }
 
-    private val bridge = Bridge()
+        @JavascriptInterface
+        fun scroll(dy: Double, top: Int) {
+            runOnUiThread {
+                atTop[t.ordinal] = top == 1
+                if (t == tab && settingsPage == null) {
+                    collapseOnScroll((dy * density).toFloat(), top == 1)
+                    root.invalidate()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun media(url: String, kind: String) {
+            runOnUiThread { onMedia(url, kind) }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun webFor(t: Tab): WebView {
@@ -249,7 +361,6 @@ class MainActivity : AppCompatActivity() {
         w.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
             userAgentString = userAgent
             setSupportZoom(false)
@@ -266,9 +377,9 @@ class MainActivity : AppCompatActivity() {
         w.isVerticalScrollBarEnabled = false
         w.isHorizontalScrollBarEnabled = false
         w.setBackgroundColor(getColor(R.color.app_bg))
-        w.addJavascriptInterface(bridge, "IrisBridge")
+        w.addJavascriptInterface(Bridge(t), "IrisBridge")
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(w, WebScript.build(bottomCss()), setOf("https://www.instagram.com"))
+            WebViewCompat.addDocumentStartJavaScript(w, WebScript.build(config()), setOf("https://www.instagram.com"))
         }
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -286,9 +397,14 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                atTop[t.ordinal] = true
+            }
+
             override fun onPageFinished(view: WebView, url: String?) {
-                view.evaluateJavascript(WebScript.build(bottomCss()), null)
+                view.evaluateJavascript(WebScript.build(config()), null)
                 if (signedIn()) loadedSignedIn[t.ordinal] = true
+                refreshers[t.ordinal]?.isRefreshing = false
             }
         }
         w.webChromeClient = object : WebChromeClient() {
@@ -306,32 +422,184 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        // the page starts under the status bar; it runs down behind the glass bar
-        content.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
-            topMargin = statusTop
-        })
+
+        // pull down at the top to refresh; the circle is a little ball of liquid glass
+        val srl = SwipeRefreshLayout(this)
+        srl.setColorSchemeColors(if (Glass.isNight(this)) Color.WHITE else Color.rgb(40, 44, 52))
+        srl.setOnChildScrollUpCallback { _, _ -> !atTop[t.ordinal] }
+        srl.setOnRefreshListener {
+            haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+            w.reload()
+            srl.postDelayed({ srl.isRefreshing = false }, 12000)
+        }
+        srl.addView(w, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        circles[t.ordinal] = glassCircle(srl)
+        srl.setProgressViewOffset(true, statusTop - dp(44), statusTop + dp(40))
+        // the settings page (if open) stays on top
+        val at = settingsPage?.let { content.indexOfChild(it) } ?: -1
+        content.addView(srl, if (at >= 0) at else content.childCount,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        refreshers[t.ordinal] = srl
         webs[t.ordinal] = w
         loadedSignedIn[t.ordinal] = signedIn()
         w.loadUrl(urlFor(t))
         return w
     }
 
-    private fun pushInsetsToPages() {
-        val js = WebScript.build(bottomCss())
-        for (w in webs) {
-            if (w == null) continue
-            val lp = w.layoutParams as FrameLayout.LayoutParams
-            if (lp.topMargin != statusTop) {
-                lp.topMargin = statusTop
-                w.layoutParams = lp
+    /** Turns the refresh circle into glass (same trick as Lucent); null if not possible. */
+    private fun glassCircle(srl: SwipeRefreshLayout): View? = try {
+        val f = SwipeRefreshLayout::class.java.getDeclaredField("mCircleView")
+        f.isAccessible = true
+        (f.get(srl) as? View)?.apply {
+            background = Glass.skin(this@MainActivity, null, lensOn)
+            elevation = 0f
+            outlineProvider = ViewOutlineProvider.BACKGROUND
+            try {
+                val pd = SwipeRefreshLayout::class.java.getDeclaredField("mProgress")
+                pd.isAccessible = true
+                val prog = pd.get(srl)
+                val ringF = prog!!.javaClass.getDeclaredField("mRing")
+                ringF.isAccessible = true
+                val ring = ringF.get(prog)
+                for (name in listOf("mPaint", "mArrowPaint")) {
+                    val pf = ring!!.javaClass.getDeclaredField(name)
+                    pf.isAccessible = true
+                    (pf.get(ring) as? android.graphics.Paint)?.setShadowLayer(dpf(4f), 0f, 0f, Color.argb(200, 255, 255, 255))
+                }
+            } catch (e: Exception) {
+                // no glow then
             }
-            w.evaluateJavascript(js, null)
         }
+    } catch (e: Exception) {
+        srl.setProgressBackgroundColorSchemeColor(if (Glass.isNight(this)) Color.rgb(36, 38, 46) else Color.WHITE)
+        null
+    }
+
+    private fun pushInsetsToPages() {
+        for (srl in refreshers) srl?.setProgressViewOffset(true, statusTop - dp(44), statusTop + dp(40))
+        pushConfig()
+    }
+
+    // ================================================================ saving media
+
+    private fun onMedia(url: String, kind: String) {
+        if (!url.startsWith("http")) {
+            Toast.makeText(this, t("Ez a videó nem menthető (az Instagram darabokban küldi)", "This video can't be saved (Instagram streams it in pieces)"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingMedia = url
+        pendingKind = kind
+        haptic(HapticFeedbackConstants.LONG_PRESS)
+        (savePill.getChildAt(1) as TextView).text =
+            if (kind == "video") t("Videó mentése", "Save video") else t("Kép mentése", "Save picture")
+        showSavePill(true)
+    }
+
+    private fun showSavePill(show: Boolean) {
+        savePill.removeCallbacks(hidePill)
+        savePill.animate().cancel()
+        if (show) {
+            savePill.visibility = View.VISIBLE
+            savePill.translationY = dpf(16f)
+            savePill.animate().alpha(1f).translationY(0f).setDuration(260).setInterpolator(OvershootInterpolator(1.1f))
+                .setUpdateListener { root.invalidate() }.start()
+            savePill.postDelayed(hidePill, 4000)
+        } else {
+            savePill.animate().alpha(0f).translationY(dpf(12f)).setDuration(180)
+                .setUpdateListener { root.invalidate() }
+                .withEndAction { savePill.visibility = View.GONE }.start()
+        }
+    }
+
+    private fun saveMedia() {
+        val url = pendingMedia ?: return
+        showSavePill(false)
+        try {
+            val video = pendingKind == "video"
+            val ext = if (video) "mp4" else "jpg"
+            val name = "iris_${System.currentTimeMillis()}.$ext"
+            val req = DownloadManager.Request(Uri.parse(url))
+                .addRequestHeader("User-Agent", userAgent)
+                .addRequestHeader("Referer", "https://www.instagram.com/")
+                .setTitle(name)
+                .setMimeType(if (video) "video/mp4" else "image/jpeg")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_PICTURES, "Iris/$name")
+            CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
+            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+            Toast.makeText(this, t("Mentés a Képek/Iris mappába", "Saving to Pictures/Iris"), Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, t("Nem sikerült menteni", "Couldn't save it"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ================================================================ settings
+
+    private fun openSettings() {
+        if (settingsPage != null) return
+        val page = SettingsPage(this, settings, this)
+        page.applySkin(lensOn)
+        page.applyInsets(statusTop, navBottom + dp(12) + dp(56) + dp(24))
+        page.scroll.setOnScrollChangeListener { _, _, _, _, _ -> root.invalidate() }
+        content.addView(page, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        settingsPage = page
+        webs[tab.ordinal]?.evaluateJavascript(WebScript.PAUSE_MEDIA, null)
+        setBarCollapsed(false)
+        page.translationX = dpf(60f)
+        page.alpha = 0f
+        page.animate().translationX(0f).alpha(1f).setDuration(320).setInterpolator(DecelerateInterpolator(1.8f))
+            .setUpdateListener { root.invalidate() }.start()
+    }
+
+    private fun closeSettings() {
+        val page = settingsPage ?: return
+        settingsPage = null
+        page.animate().translationX(dpf(60f)).alpha(0f).setDuration(220).setInterpolator(DecelerateInterpolator())
+            .setUpdateListener { root.invalidate() }
+            .withEndAction { content.removeView(page) }.start()
+    }
+
+    override fun onClose() = closeSettings()
+
+    override fun tick() = haptic()
+
+    override fun onGlassChanged() {
+        val wasLens = lensOn
+        applyGlassSettings()
+        if (Glass.lensSupported() != wasLens) {
+            lens?.clear()
+            lens = null
+            setupLens()
+            applySkins()
+            for ((i, srl) in refreshers.withIndex()) if (srl != null) circles[i]?.background = Glass.skin(this, null, lensOn)
+            settingsPage?.applySkin(lensOn)
+        }
+        root.invalidate()
+    }
+
+    override fun onBarChanged() {
+        if (!settings.collapseBar) setBarCollapsed(false)
+        val want = visibleTabs()
+        if (want != shown) {
+            shown = want
+            rebuildTabViews()
+            if (tab !in shown) selectTab(Tab.HOME, animate = false)
+            placeIndicator(false)
+        }
+    }
+
+    override fun onContentChanged() = pushConfig()
+
+    override fun onIconChanged(key: String) {
+        settings.icon = key
+        AppIcons.apply(this, key)
+        Toast.makeText(this, t("Az új ikon pár másodperc múlva jelenik meg", "The new icon shows up in a few seconds"), Toast.LENGTH_SHORT).show()
     }
 
     // ================================================================ glass
 
-    private fun setupGlass() {
+    private fun setupLens() {
         lensOn = Glass.lensSupported() && try {
             lens = LensEffect(content).apply {
                 // same values as Lucent
@@ -345,6 +613,10 @@ class MainActivity : AppCompatActivity() {
             lens = null
             false
         }
+    }
+
+    private fun setupGlass() {
+        setupLens()
         applySkins()
         applyBars()
         root.viewTreeObserver.addOnPreDrawListener {
@@ -359,6 +631,11 @@ class MainActivity : AppCompatActivity() {
         tabBarBg = bg
         tabBar.background = bg
         tabBar.outlineProvider = null
+        savePill.background = Glass.skin(this, null, lensOn)
+        val text = Glass.textColor(this)
+        (savePill.getChildAt(0) as ImageView).setColorFilter(text)
+        (savePill.getChildAt(1) as TextView).setTextColor(text)
+        collapsedIcon.setColorFilter(text)
         val night = Glass.isNight(this)
         // resting capsule: frosted; pressed: clear liquid glass (rim + sheen over the lens)
         val frost = GradientDrawable().apply {
@@ -389,8 +666,8 @@ class MainActivity : AppCompatActivity() {
         out.set(l, t, l + v.width * v.scaleX, t + v.height * v.scaleY)
     }
 
-    private fun slot(l: LensEffect, index: Int, v: View, radius: Float?) {
-        if (v.visibility != View.VISIBLE || v.alpha < 0.02f || v.width == 0) {
+    private fun slot(l: LensEffect, index: Int, v: View?, radius: Float?, refr: Float = 1f) {
+        if (v == null || v.visibility != View.VISIBLE || v.alpha < 0.02f || v.width == 0) {
             l.clearSlot(index)
             return
         }
@@ -402,7 +679,9 @@ class MainActivity : AppCompatActivity() {
         }
         rectOf(v, tmp)
         val r = radius ?: (tmp.height() / 2f)
-        l.setSlot(index, tmp.left, tmp.top, tmp.right, tmp.bottom, r, dpf(2f), a.coerceIn(0f, 1f), 0f)
+        // refr < 1: edge-only refraction (icon buttons), sharp inside so the icon stays crisp
+        l.setSlot(index, tmp.left, tmp.top, tmp.right, tmp.bottom, r, if (refr < 1f) 0f else dpf(2f),
+            a.coerceIn(0f, 1f), if (refr < 1f) -refr else 0f)
     }
 
     private fun updateLens() {
@@ -424,6 +703,22 @@ class MainActivity : AppCompatActivity() {
             l.clearSlot(0)
             l.clearSlot(2)
         }
+        val page = settingsPage
+        // the refresh ball: only a faint bend at its rim, so the spinning ring inside isn't distorted
+        val circle = circles[tab.ordinal]
+        val srl = refreshers[tab.ordinal]
+        if (page == null && circle != null && srl != null && circle.visibility == View.VISIBLE &&
+            circle.scaleX > 0.15f && circle.alpha > 0.05f && (srl.isRefreshing || circle.top > statusTop - dp(20))
+        ) slot(l, 4, circle, null, refr = 0.22f) else l.clearSlot(4)
+        slot(l, 5, page?.back, null, refr = 0.8f)
+        slot(l, 6, savePill, null)
+
+        // content scrolled under the status bar flows into a soft blur (the glass top band)
+        val night = Glass.isNight(this)
+        val tint = if (night) Color.argb(90, 0, 0, 0) else Color.argb(70, 255, 255, 255)
+        val scrolled = if (page != null) page.scroll.scrollY > 0 else !atTop[tab.ordinal]
+        if (scrolled && statusTop > 0) l.setTop(statusTop.toFloat(), dpf(18f), dpf(12f), tint, 0f, true)
+        else l.setTop(0f, 0f, 0f, 0, 0f, false)
         l.apply()
     }
 
@@ -431,7 +726,27 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTabs() {
-        Tab.values().forEachIndexed { i, t ->
+        rebuildTabViews()
+        tabs.setOnTouchListener { _, ev -> onTabTouch(ev) }
+        // a layout pass of the bar puts the capsule back to its plain size: re-apply ours at once
+        tabIndicator.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (!capLayout) layoutCapsule()
+        }
+        collapsedIcon.setOnClickListener { setBarCollapsed(false) }
+        dock.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ ->
+            if (r - l != or - ol) dock.post {
+                applyDockLayout()
+                placeIndicator(false)
+            }
+        }
+    }
+
+    private fun rebuildTabViews() {
+        tabs.removeAllViews()
+        tabViews.clear()
+        tabHalos.clear()
+        tabIconViews.clear()
+        shown.forEach { t ->
             val item = LinearLayout(this)
             item.orientation = LinearLayout.VERTICAL
             item.gravity = Gravity.CENTER
@@ -456,20 +771,19 @@ class MainActivity : AppCompatActivity() {
             tabs.addView(item, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
             tabViews.add(item)
         }
-        tabs.setOnTouchListener { _, ev -> onTabTouch(ev) }
-        // a layout pass of the bar puts the capsule back to its plain size: re-apply ours at once
-        tabIndicator.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (!capLayout) layoutCapsule()
-        }
-        dock.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ ->
-            if (r - l != or - ol) dock.post { placeIndicator(false) }
-        }
+        if (::ghosts.isInitialized) addGhostSources()
+        applyDockLayout()
     }
 
     private fun setupGhosts() {
         ghosts = GhostLayer(this)
         root.addView(ghosts, root.indexOfChild(dock) + 1,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        addGhostSources()
+    }
+
+    private fun addGhostSources() {
+        ghosts.sources.clear()
         tabIconViews.forEachIndexed { i, iv ->
             ghosts.sources.add(GhostLayer.Source(iv, { tabGhost[i] * dock.alpha }, capWin, { 1f + 0.1f * pressP.coerceIn(0f, 1.2f) }))
         }
@@ -553,30 +867,49 @@ class MainActivity : AppCompatActivity() {
     private fun clampCenter(x: Float): Float = x.coerceIn(tabCenter(0), tabCenter(tabCount - 1))
 
     private fun onTabTouch(ev: MotionEvent): Boolean {
+        if (barCollapse > 0.5f) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP) setBarCollapsed(false)
+            return true
+        }
         val tw = tabWidth()
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 tabs.parent?.requestDisallowInterceptTouchEvent(true)
                 touchDownX = ev.x
                 draggingTab = false
+                longPressed = false
+                lastTickIndex = (ev.x / tw).toInt()
                 // grows in place; it only travels once the finger moves
                 pressTarget = 1f
                 startCapsule()
+                tabs.postDelayed(longPress, 480)
             }
             MotionEvent.ACTION_MOVE -> {
+                if (longPressed) return true
                 val dx = ev.x - touchDownX
-                if (!draggingTab && abs(dx) > ViewConfiguration.get(this).scaledTouchSlop) draggingTab = true
+                if (!draggingTab && abs(dx) > ViewConfiguration.get(this).scaledTouchSlop) {
+                    draggingTab = true
+                    tabs.removeCallbacks(longPress)
+                }
                 if (draggingTab) {
                     capTarget = clampCenter(ev.x)
                     startCapsule()
                 }
             }
             MotionEvent.ACTION_UP -> {
+                tabs.removeCallbacks(longPress)
+                if (longPressed) {
+                    longPressed = false
+                    placeIndicator(true)
+                    return true
+                }
                 val x = if (draggingTab) capTarget else ev.x
-                val target = Tab.values()[(x / tw).toInt().coerceIn(0, tabCount - 1)]
+                val target = shown[(x / tw).toInt().coerceIn(0, tabCount - 1)]
                 draggingTab = false
                 pressTarget = 0f
+                if (settingsPage != null) closeSettings()
                 if (target != tab) {
+                    haptic(HapticFeedbackConstants.KEYBOARD_TAP)
                     selectTab(target)
                 } else {
                     placeIndicator(true)
@@ -585,7 +918,9 @@ class MainActivity : AppCompatActivity() {
                 startCapsule()
             }
             MotionEvent.ACTION_CANCEL -> {
+                tabs.removeCallbacks(longPress)
                 draggingTab = false
+                longPressed = false
                 pressTarget = 0f
                 placeIndicator(true)
             }
@@ -637,6 +972,14 @@ class MainActivity : AppCompatActivity() {
         indicatorFrost?.alpha = (255 * (1f - p).coerceIn(0f, 1f)).toInt()
         indicatorGlass?.alpha = (255 * p.coerceIn(0f, 1f)).toInt()
         val tw = tabWidth()
+        // a light tick each time the dragged capsule passes onto another tab
+        if (draggingTab && tw > 0f) {
+            val idx = (center / tw).toInt().coerceIn(0, tabCount - 1)
+            if (idx != lastTickIndex) {
+                lastTickIndex = idx
+                haptic()
+            }
+        }
         val text = Glass.textColor(this)
         val night = Glass.isNight(this)
         val glowColor = if (night) Color.WHITE else Color.argb(255, 40, 44, 52)
@@ -683,7 +1026,7 @@ class MainActivity : AppCompatActivity() {
             lp.width = iw
             tabIndicator.layoutParams = lp
         }
-        capTarget = tabCenter(tab.ordinal)
+        capTarget = tabCenter(indexOf(tab))
         if (!animate || capX == 0f) {
             capX = capTarget
             capV = 0f
@@ -695,58 +1038,118 @@ class MainActivity : AppCompatActivity() {
         startCapsule()
     }
 
+    // ---- collapsing on scroll (like Lucent: the bar shrinks to a glass circle with the tab's icon)
+
+    private fun collapseOnScroll(dy: Float, top: Boolean) {
+        if (pressP > 0.05f || !settings.collapseBar || imeBottom > 0) return
+        if (top) setBarCollapsed(false)
+        else if (dy > dp(4)) setBarCollapsed(true)
+        else if (dy < -dp(4)) setBarCollapsed(false)
+    }
+
+    private fun setBarCollapsed(collapsed: Boolean) {
+        val target = if (collapsed) 1f else 0f
+        if (collapseTarget == target && (collapseAnim?.isRunning == true || barCollapse == target)) return
+        collapseTarget = target
+        collapseAnim?.cancel()
+        collapseAnim = ValueAnimator.ofFloat(barCollapse, target).apply {
+            duration = 420L
+            interpolator = OvershootInterpolator(0.9f)
+            addUpdateListener {
+                barCollapse = it.animatedValue as Float
+                applyDockLayout()
+            }
+            start()
+        }
+    }
+
+    private fun applyDockLayout() {
+        if (dock.width == 0) return
+        val full = fullBarWidth()
+        val small = dp(56)
+        val c = barCollapse
+        val w = (full + (small - full) * c).toInt().coerceAtLeast(small / 2)
+        val lp = tabBar.layoutParams
+        if (lp.width != w) {
+            lp.width = w
+            tabBar.layoutParams = lp
+        }
+        val tl = tabs.layoutParams
+        if (tl.width != full) {
+            tl.width = full
+            tabs.layoutParams = tl
+        }
+        tabs.clipBounds = Rect(0, 0, w, dock.height)
+        val fade = (1f - c * 1.8f).coerceIn(0f, 1f)
+        tabs.alpha = fade
+        tabIndicator.alpha = fade
+        collapsedIcon.alpha = ((c - 0.45f) / 0.55f).coerceIn(0f, 1f)
+        collapsedIcon.visibility = if (c > 0.3f) View.VISIBLE else View.GONE
+        root.invalidate()
+    }
+
+    // ---- switching pages
+
     private fun selectTab(t: Tab, animate: Boolean = true) {
         val old = tab
         tab = t
         placeIndicator(animate)
-        val to = webFor(t)
+        collapsedIcon.setImageResource(t.icon)
+        collapsedIcon.setColorFilter(Glass.textColor(this))
+        val w = webFor(t)
+        val to = refreshers[t.ordinal] ?: return
         // signed in on another tab since this page was loaded: load it again, now signed in
         if (!loadedSignedIn[t.ordinal] && signedIn()) {
             loadedSignedIn[t.ordinal] = true
-            to.loadUrl(urlFor(t))
+            w.loadUrl(urlFor(t))
         }
-        to.onResume()
-        val from = webs[old.ordinal]
+        w.onResume()
+        val from = refreshers[old.ordinal]
         if (from != null && from !== to) {
-            from.evaluateJavascript(WebScript.PAUSE_MEDIA, null)
-            if (animate) crossfade(from, to, if (t.ordinal > old.ordinal) 1 else -1)
+            webs[old.ordinal]?.evaluateJavascript(WebScript.PAUSE_MEDIA, null)
+            if (animate) crossfade(from, to, if (indexOf(t) > indexOf(old)) 1 else -1)
             else {
                 from.visibility = View.GONE
-                from.onPause()
+                webs[old.ordinal]?.onPause()
             }
         }
-        for ((i, w) in webs.withIndex()) {
-            if (w == null || w === to || w === from) continue
-            w.visibility = View.GONE
-            if (i != t.ordinal) w.onPause()
+        for ((i, srl) in refreshers.withIndex()) {
+            if (srl == null || srl === to || srl === from) continue
+            srl.visibility = View.GONE
+            webs[i]?.onPause()
         }
         to.visibility = View.VISIBLE
         if (!animate || from == null || from === to) to.alpha = 1f
+        setBarCollapsed(false)
         updateTabVisuals()
     }
 
-    /** Page switch: the old page slides and fades out, the new one in. */
+    /** Page switch: the old page slides, shrinks a touch and fades out, the new one comes in. */
     private fun crossfade(from: View, to: View, dir: Int) {
-        val shift = dpf(36f) * dir
+        val shift = dpf(40f) * dir
         from.animate().cancel()
         to.animate().cancel()
         from.visibility = View.VISIBLE
         from.alpha = 1f
         from.translationX = 0f
-        from.animate().alpha(0f).translationX(-shift).setDuration(200)
+        from.animate().alpha(0f).translationX(-shift).scaleX(0.97f).scaleY(0.97f).setDuration(200)
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
                 from.translationX = 0f
+                from.scaleX = 1f
+                from.scaleY = 1f
                 from.alpha = 1f
-                if (webs[tab.ordinal] !== from) {
+                if (refreshers[tab.ordinal] !== from) {
                     from.visibility = View.GONE
-                    (from as? WebView)?.onPause()
+                    ((from as? ViewGroup)?.getChildAt(0) as? WebView)?.onPause()
                 }
             }.start()
         to.alpha = 0f
         to.translationX = shift
+        to.scaleX = 0.98f
+        to.scaleY = 0.98f
         to.visibility = View.VISIBLE
-        to.animate().alpha(1f).translationX(0f).setDuration(300).setStartDelay(60)
+        to.animate().alpha(1f).translationX(0f).scaleX(1f).scaleY(1f).setDuration(320).setStartDelay(50)
             .setInterpolator(DecelerateInterpolator(1.6f))
             .setUpdateListener { root.invalidate() }
             .start()
@@ -756,7 +1159,10 @@ class MainActivity : AppCompatActivity() {
     private fun onTabReselected() {
         val w = webs[tab.ordinal] ?: return
         w.evaluateJavascript(WebScript.SCROLL_TOP) { r ->
-            if (r == null || r.trim('"') == "0") w.loadUrl(urlFor(tab))
+            if (r == null || r.trim('"') == "0") {
+                refreshers[tab.ordinal]?.isRefreshing = true
+                w.reload()
+            }
         }
     }
 
@@ -774,6 +1180,10 @@ class MainActivity : AppCompatActivity() {
             val dockLp = dock.layoutParams as FrameLayout.LayoutParams
             dockLp.bottomMargin = navBottom + dp(12)
             dock.layoutParams = dockLp
+            val pillLp = savePill.layoutParams as FrameLayout.LayoutParams
+            pillLp.bottomMargin = navBottom + dp(12) + dp(56) + dp(12)
+            savePill.layoutParams = pillLp
+            settingsPage?.applyInsets(statusTop, navBottom + dp(12) + dp(56) + dp(24))
             // keyboard open (e.g. writing a message): the page shrinks above it, the bar steps aside
             content.setPadding(0, 0, 0, imeBottom)
             if (imeChanged) {
