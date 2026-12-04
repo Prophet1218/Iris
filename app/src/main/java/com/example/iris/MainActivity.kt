@@ -85,11 +85,14 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
     private lateinit var collapsedIcon: ImageView
     private lateinit var ghosts: GhostLayer
     private lateinit var savePill: LinearLayout
+    private lateinit var bubbleScrim: View
 
     private val webs = arrayOfNulls<WebView>(all.size)
     private val refreshers = arrayOfNulls<SwipeRefreshLayout>(all.size)
     private val circles = arrayOfNulls<View>(all.size)
     private val atTop = BooleanArray(all.size) { true }
+    /** A chat is open in that tab: the glass bar steps aside so it doesn't cover the message field. */
+    private val inChat = BooleanArray(all.size)
     /** Whether the page was loaded while signed in (if not, it's reloaded after signing in). */
     private val loadedSignedIn = BooleanArray(all.size)
 
@@ -250,7 +253,16 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         }
         savePill.addView(st, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         savePill.setOnClickListener { saveMedia() }
-        root.addView(savePill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        // a tap anywhere else closes the bubble
+        bubbleScrim = View(this).apply {
+            visibility = View.GONE
+            setOnTouchListener { _, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) showSavePill(false)
+                true
+            }
+        }
+        root.addView(bubbleScrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(savePill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48), Gravity.TOP or Gravity.START))
 
         // floating glass dock with the tab bar
         dock = FrameLayout(this).apply {
@@ -299,14 +311,34 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         return "https://www.instagram.com$path"
     }
 
-    private fun config(): WebScript.Config {
-        val bottom = if (imeBottom > 0) 0 else ((navBottom + dp(12) + dp(56) + dp(16)) / density).toInt()
-        return WebScript.Config((statusTop / density).toInt(), bottom, Glass.isNight(this), settings)
+    private fun config(t: Tab): WebScript.Config {
+        val bottom = when {
+            imeBottom > 0 -> 0
+            inChat[t.ordinal] -> navBottom
+            else -> navBottom + dp(12) + dp(56) + dp(16)
+        }
+        return WebScript.Config((statusTop / density).toInt(), (bottom / density).toInt(), Glass.isNight(this), settings)
     }
 
     private fun pushConfig() {
-        val js = WebScript.build(config())
-        for (w in webs) w?.evaluateJavascript(js, null)
+        for (t in all) webs[t.ordinal]?.evaluateJavascript(WebScript.build(config(t)), null)
+    }
+
+    /** The bar is hidden while the keyboard is open or a chat fills the screen. */
+    private fun updateDock() {
+        val show = imeBottom == 0 && !inChat[tab.ordinal]
+        val visibleNow = dock.visibility == View.VISIBLE && dock.alpha > 0.5f
+        if (show == visibleNow) return
+        dock.animate().cancel()
+        if (show) {
+            dock.visibility = View.VISIBLE
+            dock.animate().alpha(1f).translationY(0f).setDuration(260).setInterpolator(DecelerateInterpolator(1.6f))
+                .setUpdateListener { root.invalidate() }.start()
+        } else {
+            dock.animate().alpha(0f).translationY(dpf(24f)).setDuration(180)
+                .setUpdateListener { root.invalidate() }
+                .withEndAction { dock.visibility = View.GONE }.start()
+        }
     }
 
     private fun isInstagram(host: String?): Boolean = host != null && (
@@ -349,8 +381,8 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         }
 
         @JavascriptInterface
-        fun media(url: String, kind: String) {
-            runOnUiThread { onMedia(url, kind) }
+        fun media(url: String, kind: String, x: Double, y: Double) {
+            runOnUiThread { onMedia(url, kind, (x * density).toFloat(), (y * density).toFloat()) }
         }
     }
 
@@ -379,7 +411,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         w.setBackgroundColor(getColor(R.color.app_bg))
         w.addJavascriptInterface(Bridge(t), "IrisBridge")
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(w, WebScript.build(config()), setOf("https://www.instagram.com"))
+            WebViewCompat.addDocumentStartJavaScript(w, WebScript.build(config(t)), setOf("https://www.instagram.com"))
         }
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -397,12 +429,21 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
                 return true
             }
 
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                val chat = url?.contains("/direct/t/") == true
+                if (chat != inChat[t.ordinal]) {
+                    inChat[t.ordinal] = chat
+                    view.evaluateJavascript(WebScript.build(config(t)), null)
+                    if (t == tab) updateDock()
+                }
+            }
+
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 atTop[t.ordinal] = true
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
-                view.evaluateJavascript(WebScript.build(config()), null)
+                view.evaluateJavascript(WebScript.build(config(t)), null)
                 if (signedIn()) loadedSignedIn[t.ordinal] = true
                 refreshers[t.ordinal]?.isRefreshing = false
             }
@@ -482,7 +523,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
 
     // ================================================================ saving media
 
-    private fun onMedia(url: String, kind: String) {
+    private fun onMedia(url: String, kind: String, x: Float, y: Float) {
         if (!url.startsWith("http")) {
             Toast.makeText(this, t("Ez a videó nem menthető (az Instagram darabokban küldi)", "This video can't be saved (Instagram streams it in pieces)"), Toast.LENGTH_SHORT).show()
             return
@@ -490,8 +531,22 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         pendingMedia = url
         pendingKind = kind
         haptic(HapticFeedbackConstants.LONG_PRESS)
-        (savePill.getChildAt(1) as TextView).text =
-            if (kind == "video") t("Videó mentése", "Save video") else t("Kép mentése", "Save picture")
+        (savePill.getChildAt(1) as TextView).text = t("Letöltés", "Download")
+        // the bubble pops up just above the finger (below it if there's no room above)
+        savePill.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(dp(48), View.MeasureSpec.EXACTLY))
+        val w = savePill.measuredWidth
+        val h = dp(48)
+        val bx = (x - w / 2f).coerceIn(dpf(12f), (root.width - w - dp(12)).toFloat().coerceAtLeast(dpf(12f)))
+        var by = y - h - dpf(28f)
+        val below = by < statusTop + dpf(8f)
+        if (below) by = y + dpf(28f)
+        val lp = savePill.layoutParams as FrameLayout.LayoutParams
+        lp.leftMargin = bx.toInt()
+        lp.topMargin = by.toInt()
+        savePill.layoutParams = lp
+        savePill.pivotX = (x - bx).coerceIn(0f, w.toFloat())
+        savePill.pivotY = if (below) 0f else h.toFloat()
         showSavePill(true)
     }
 
@@ -499,13 +554,19 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         savePill.removeCallbacks(hidePill)
         savePill.animate().cancel()
         if (show) {
+            bubbleScrim.visibility = View.VISIBLE
             savePill.visibility = View.VISIBLE
-            savePill.translationY = dpf(16f)
-            savePill.animate().alpha(1f).translationY(0f).setDuration(260).setInterpolator(OvershootInterpolator(1.1f))
+            savePill.alpha = 0f
+            savePill.scaleX = 0.5f
+            savePill.scaleY = 0.5f
+            savePill.translationY = 0f
+            savePill.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(OvershootInterpolator(1.6f))
                 .setUpdateListener { root.invalidate() }.start()
-            savePill.postDelayed(hidePill, 4000)
+            savePill.postDelayed(hidePill, 5000)
         } else {
-            savePill.animate().alpha(0f).translationY(dpf(12f)).setDuration(180)
+            bubbleScrim.visibility = View.GONE
+            if (savePill.visibility != View.VISIBLE) return
+            savePill.animate().alpha(0f).scaleX(0.7f).scaleY(0.7f).setDuration(160)
                 .setUpdateListener { root.invalidate() }
                 .withEndAction { savePill.visibility = View.GONE }.start()
         }
@@ -1121,6 +1182,7 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
         to.visibility = View.VISIBLE
         if (!animate || from == null || from === to) to.alpha = 1f
         setBarCollapsed(false)
+        updateDock()
         updateTabVisuals()
     }
 
@@ -1175,26 +1237,14 @@ class MainActivity : AppCompatActivity(), SettingsPage.Host {
             statusTop = sys.top
             navBottom = sys.bottom
             val imeNow = if (ime.bottom > sys.bottom) ime.bottom else 0
-            val imeChanged = (imeNow > 0) != (imeBottom > 0)
             imeBottom = imeNow
             val dockLp = dock.layoutParams as FrameLayout.LayoutParams
             dockLp.bottomMargin = navBottom + dp(12)
             dock.layoutParams = dockLp
-            val pillLp = savePill.layoutParams as FrameLayout.LayoutParams
-            pillLp.bottomMargin = navBottom + dp(12) + dp(56) + dp(12)
-            savePill.layoutParams = pillLp
             settingsPage?.applyInsets(statusTop, navBottom + dp(12) + dp(56) + dp(24))
             // keyboard open (e.g. writing a message): the page shrinks above it, the bar steps aside
             content.setPadding(0, 0, 0, imeBottom)
-            if (imeChanged) {
-                dock.animate().cancel()
-                if (imeBottom > 0) {
-                    dock.animate().alpha(0f).setDuration(120).withEndAction { dock.visibility = View.GONE }.start()
-                } else {
-                    dock.visibility = View.VISIBLE
-                    dock.animate().alpha(1f).setDuration(200).start()
-                }
-            }
+            updateDock()
             pushInsetsToPages()
             insets
         }

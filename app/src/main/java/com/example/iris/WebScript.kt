@@ -98,26 +98,58 @@ object WebScript {
            !el.parentElement.querySelector('article')) { el = el.parentElement; n++; }
     return el;
   }
-  // the site's sticky / fixed header goes under the status bar, so it moves down by its height
-  function shiftTop(){
-    var pts = [[window.innerWidth / 2, 2], [12, 2], [window.innerWidth - 12, 2]];
-    for (var p = 0; p < pts.length; p++) {
-      var els = document.elementsFromPoint(pts[p][0], pts[p][1]);
-      for (var i = 0; i < els.length && i < 6; i++) {
-        var f = fixedAncestor(els[i]);
-        if (!f || f.hasAttribute('data-iris-top')) continue;
-        var r = f.getBoundingClientRect();
-        var cs = getComputedStyle(f);
-        if (r.height < 140 && parseFloat(cs.top) === 0) {
-          f.setAttribute('data-iris-top', '1');
-          f.style.setProperty('top', (C.status / (C.zoom || 1)) + 'px', 'important');
+  // Top bars and full-screen layers (messages, viewers) are fitted between the status bar and
+  // the bottom: a full-screen layer gets padding, a small top bar moves under the status bar.
+  // On the home feed the top bar ("For you") is not kept: it scrolls away with the page.
+  function resetTops(){
+    var ts = document.querySelectorAll('[data-iris-top]');
+    for (var i = 0; i < ts.length; i++) {
+      var e = ts[i];
+      e.removeAttribute('data-iris-top');
+      ['top', 'position', 'padding-top', 'padding-bottom', 'box-sizing'].forEach(function(p){ e.style.removeProperty(p); });
+    }
+  }
+  function fitTop(){
+    var z = C.zoom || 1, S = C.status / z, Bp = C.bottom / z, home = location.pathname === '/';
+    var ys = [2, C.status + 2];
+    var xs = [window.innerWidth / 2, 12, window.innerWidth - 12];
+    for (var a = 0; a < ys.length; a++) for (var b = 0; b < xs.length; b++) {
+      var els = document.elementsFromPoint(xs[b], ys[a]);
+      for (var i = 0; i < els.length && i < 8; i++) {
+        var el = els[i], n = 0;
+        while (el && el !== document.body && el !== document.documentElement && n < 14) {
+          if (el.hasAttribute('data-iris-top')) break;
+          var cs = getComputedStyle(el), pos = cs.position;
+          if (pos === 'fixed' || pos === 'sticky' || pos === 'absolute') {
+            var r = el.getBoundingClientRect();
+            if (pos !== 'sticky' && r.top <= 1 && r.height >= window.innerHeight * 0.85) {
+              el.setAttribute('data-iris-top', 'full');
+              el.style.setProperty('box-sizing', 'border-box', 'important');
+              el.style.setProperty('padding-top', S + 'px', 'important');
+              el.style.setProperty('padding-bottom', Bp + 'px', 'important');
+              break;
+            }
+            if (pos !== 'absolute' && r.height < 140 && parseFloat(cs.top) === 0) {
+              el.setAttribute('data-iris-top', 'bar');
+              if (home) {
+                if (pos === 'sticky') el.style.setProperty('position', 'relative', 'important');
+                else { el.style.setProperty('position', 'absolute', 'important'); el.style.setProperty('top', S + 'px', 'important'); }
+              } else {
+                el.style.setProperty('top', S + 'px', 'important');
+              }
+              break;
+            }
+          }
+          el = el.parentElement; n++;
         }
       }
     }
   }
+  var lastPath = location.pathname;
   var sent = null;
   function scan(){
     put();
+    if (location.pathname !== lastPath) { lastPath = location.pathname; resetTops(); }
     // our glass bar replaces the site's own bottom bar
     var links = document.querySelectorAll('a[href="/explore/"],a[href="/reels/"],a[href^="/direct/inbox"]');
     for (var i = 0; i < links.length; i++) {
@@ -145,7 +177,7 @@ object WebScript {
     }
     var apps = document.querySelectorAll('a[href*="play.google.com"],a[href*="apps.apple.com"],a[href^="intent:"]');
     for (var k = 0; k < apps.length; k++) hide(fixedAncestor(apps[k]));
-    shiftTop();
+    fitTop();
 
     var arts = document.querySelectorAll('article');
     for (var q = 0; q < arts.length; q++) {
@@ -222,7 +254,7 @@ object WebScript {
     acc += y - prev;
     top = y <= 1 ? 1 : 0;
     if (!pending) { pending = true; requestAnimationFrame(flush); }
-    if (y < 200) shiftTop();
+    if (y < 200) fitTop();
   }, {capture: true, passive: true});
 
   // ---- saving pictures / videos on long press
@@ -233,14 +265,14 @@ object WebScript {
       var el = els[i];
       if (el.tagName === 'IMG' && el.offsetWidth > 80) {
         e.preventDefault();
-        try { IrisBridge.media(el.currentSrc || el.src, 'image'); } catch (x) {}
+        try { IrisBridge.media(el.currentSrc || el.src, 'image', e.clientX, e.clientY); } catch (x) {}
         return;
       }
       if (el.tagName === 'VIDEO') {
         e.preventDefault();
         var src = el.currentSrc || el.src || '';
         if (!src) { var so = el.querySelector('source'); if (so) src = so.src; }
-        try { IrisBridge.media(src, 'video'); } catch (x) {}
+        try { IrisBridge.media(src, 'video', e.clientX, e.clientY); } catch (x) {}
         return;
       }
     }
@@ -264,13 +296,10 @@ object WebScript {
     config: function(c){
       var changed = c.ads !== C.ads || c.suggested !== C.suggested || c.rows !== C.rows ||
         c.threads !== C.threads || c.reels !== C.reels;
-      var moved = c.status !== C.status || c.zoom !== C.zoom;
+      var moved = c.status !== C.status || c.zoom !== C.zoom || c.bottom !== C.bottom;
       C = c;
       if (changed) unhideAll();
-      if (moved) {
-        var ts = document.querySelectorAll('[data-iris-top]');
-        for (var i = 0; i < ts.length; i++) { ts[i].removeAttribute('data-iris-top'); ts[i].style.removeProperty('top'); }
-      }
+      if (moved) resetTops();
       put(); queue();
     }
   };

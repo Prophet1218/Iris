@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.iris"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     // Same fixed signing key as the other glass apps, so updates install over the old version.
